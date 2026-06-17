@@ -1,10 +1,95 @@
 # ============================================================
 # docker-compose.yml
-# 功能说明：一键启动全套服务（巡检服务 + MySQL）
-# 开发阶段：第三阶段 任务3.4
+# 功能说明：一键启动全套服务
+#           服务1：mysql-ops    MySQL 数据库
+#           服务2：ops-monitor  巡检服务（依赖 MySQL）
+# 对应任务：第三阶段 任务3.4
+# 启动命令：docker-compose up -d
+# 停止命令：docker-compose down
+# 查看日志：docker-compose logs -f
 # ============================================================
 
-# 待开发
-version: '3'
+version: '3.8'
+
+# ── 定义网络：让两个容器互相通信
+# 容器内可以用服务名当域名，如 mysql-ops:3306
+networks:
+  ops-network:
+    driver: bridge    # 桥接网络，最常用的容器网络模式
+
+# ── 定义数据卷：让数据持久化保存，容器删除后数据不丢失
+volumes:
+  mysql-data:         # MySQL 数据文件持久化
+  ops-logs:           # 巡检日志持久化
+
+# ══════════════════════════════════════════════════════════════
+# 服务定义
+# ══════════════════════════════════════════════════════════════
 services:
-  # 后续添加 MySQL 和巡检服务配置
+
+  # ── 服务1：MySQL 数据库
+  mysql-ops:
+    image: mysql:5.7                  # 使用 MySQL 5.7，与之前手动启动的版本一致
+    container_name: mysql-ops         # 固定容器名，方便用 docker exec 连进去
+    restart: always                   # 容器异常退出后自动重启
+
+    environment:
+      MYSQL_ROOT_PASSWORD: ops123456  # root 密码（与 check.sh 配置保持一致）
+      MYSQL_DATABASE: ops_monitor     # 自动创建数据库
+      MYSQL_CHARACTER_SET_SERVER: utf8mb4  # 字符集，支持中文
+      MYSQL_COLLATION_SERVER: utf8mb4_unicode_ci
+
+    ports:
+      - "3306:3306"                   # 宿主机3306 → 容器3306，方便从虚拟机连接
+
+    volumes:
+      # MySQL 数据持久化到命名卷，容器重建后数据不丢
+      - mysql-data:/var/lib/mysql
+      # 容器启动时自动执行初始化 SQL（建表）
+      # /docker-entrypoint-initdb.d/ 是 MySQL 官方镜像的约定目录
+      - ./sql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+
+    networks:
+      - ops-network
+
+    # 健康检查：每30秒检查一次 MySQL 是否就绪
+    # 只有 MySQL 健康了，巡检服务才会启动
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost",
+             "-uroot", "-pops123456"]
+      interval: 30s     # 每30秒检查一次
+      timeout: 10s      # 超过10秒算失败
+      retries: 5        # 连续失败5次才标记为 unhealthy
+      start_period: 30s # 容器启动后等30秒再开始检查（留时间给MySQL初始化）
+
+  # ── 服务2：巡检服务
+  ops-monitor:
+    build:
+      context: .          # Dockerfile 所在目录（项目根目录）
+      dockerfile: Dockerfile
+    image: ops-monitor:1.0
+    container_name: ops-monitor
+    restart: always
+
+    # 依赖关系：等 MySQL 健康后再启动巡检服务
+    depends_on:
+      mysql-ops:
+        condition: service_healthy   # 必须等 MySQL healthcheck 通过
+
+    environment:
+      # 覆盖数据库连接配置
+      # 注意：容器内连接 MySQL 要用服务名 mysql-ops，不能用 127.0.0.1
+      DB_HOST: mysql-ops
+      DB_PORT: "3306"
+      DB_USER: root
+      DB_PASS: ops123456
+      DB_NAME: ops_monitor
+
+    volumes:
+      # 把容器内的日志目录挂载到宿主机，方便直接查看
+      - ops-logs:/app/logs
+      # 把宿主机的 docs 目录挂载进去，生成的报告文件直接在宿主机可见
+      - ./docs:/app/docs
+
+    networks:
+      - ops-network
